@@ -11,15 +11,13 @@ def records_to_df(records: list[dict]) -> pd.DataFrame:
     df["charge_start"] = pd.to_datetime(df["charge_start"], errors="coerce")
     df["charge_end"] = pd.to_datetime(df["charge_end"], errors="coerce")
 
-    # 充電時長（分鐘）
     df["charge_duration_min"] = (
         (df["charge_end"] - df["charge_start"]).dt.total_seconds() / 60
     ).round(1)
+    df["charge_duration_h"] = (df["charge_duration_min"] / 60).round(2)
 
-    # 充電費用
-    df["charge_cost"] = (df["actual_kwh"] * df["charge_rate"]).round(2)
+    df["charge_cost"] = (df["actual_kwh"] * df["charge_rate"]).round(1)
 
-    # 能耗 kWh/100km（以上次充電後里程為分母）
     df["energy_per_100km"] = df.apply(
         lambda r: round(r["actual_kwh"] / r["last_mileage"] * 100, 2)
         if r["last_mileage"] and r["last_mileage"] > 0
@@ -27,115 +25,184 @@ def records_to_df(records: list[dict]) -> pd.DataFrame:
         axis=1,
     )
 
+    # 站點全名（廠牌 + 站點名）
+    df["station_full"] = df.apply(
+        lambda r: f"{r.get('station_brand','') or ''} {r.get('station_name','') or ''}".strip(),
+        axis=1,
+    )
+
+    # SOC 範圍欄位
+    df["soc_range"] = df.apply(
+        lambda r: f"{int(r['start_soc'])}% → {int(r['end_soc'])}%"
+        if pd.notna(r.get("start_soc")) and pd.notna(r.get("end_soc"))
+        else "",
+        axis=1,
+    )
+
     return df
 
 
 def build_display_df(df: pd.DataFrame) -> pd.DataFrame:
+    """仿 admin 頁面的表格格式：最新排前、欄位精簡、SOC 合併顯示"""
     if df.empty:
         return df
 
-    cols = {
-        "vehicle_id": "車號",
-        "charge_start": "充電開始",
-        "charge_end": "充電結束",
-        "charge_duration_min": "充電時長(分)",
-        "station_brand": "充電站廠牌",
-        "charge_type": "超/慢充",
-        "station_name": "站點名稱",
-        "charge_gun": "充電槍",
-        "start_soc": "開始電量(%)",
-        "end_soc": "結束電量(%)",
-        "display_kwh": "表顯度數",
-        "actual_kwh": "實際度數",
-        "charge_rate": "費率(元/度)",
-        "charge_cost": "充電費用(元)",
-        "energy_per_100km": "能耗(kWh/100km)",
-        "current_mileage": "當下里程",
-        "last_mileage": "上次後里程",
-        "payment_method": "充電付費",
-        "parking_payment": "停車付費",
-        "parking_fee": "停車費(元)",
+    out = df.copy()
+
+    # 日期格式
+    out["日期時間"] = out["charge_start"].dt.strftime("%Y-%m-%d %H:%M")
+
+    col_map = {
+        "日期時間":        "日期時間",
+        "station_full":    "充電站",
+        "charge_type":     "型態",
+        "vehicle_id":      "車號",
+        "charge_gun":      "充電槍",
+        "soc_range":       "SOC",
+        "actual_kwh":      "實際度數(kWh)",
+        "charge_cost":     "費用(元)",
+        "energy_per_100km":"能耗(kWh/100km)",
+        "current_mileage": "里程(km)",
+        "last_mileage":    "行駛(km)",
+        "charge_rate":     "費率(元/度)",
+        "charge_duration_h":"充電時長(h)",
+        "payment_method":  "充電付費",
+        "parking_fee":     "停車費(元)",
     }
-    existing = {k: v for k, v in cols.items() if k in df.columns}
-    return df[list(existing.keys())].rename(columns=existing)
+
+    existing = [c for c in col_map if c in out.columns or c == "日期時間"]
+    result = out[existing].rename(columns=col_map)
+
+    # 最新排前
+    result = result.sort_values("日期時間", ascending=False).reset_index(drop=True)
+    return result
 
 
 def build_charts(df: pd.DataFrame):
+    """仿 charging 頁面：超慢充比例、站點排行、能耗趨勢、每月費用"""
     if df.empty or len(df) < 1:
         return None
 
-    dates = df["charge_start"].dt.strftime("%m/%d %H:%M")
+    # ── 圖1：超充 vs 慢充（圓餅）────────────────────────────
+    type_group = df.groupby("charge_type").agg(
+        count=("actual_kwh", "count"),
+        kwh=("actual_kwh", "sum"),
+        cost=("charge_cost", "sum"),
+    ).reset_index()
 
-    fig = make_subplots(
-        rows=2,
-        cols=2,
-        subplot_titles=(
-            "能耗趨勢 (kWh/100km)",
-            "每次充電費用 (元)",
-            "每次充電 SOC 變化 (%)",
-            "里程累積",
-        ),
-        vertical_spacing=0.15,
-        horizontal_spacing=0.1,
+    colors_pie = {"超充": "#E53935", "慢充": "#1E88E5"}
+    pie_colors = [colors_pie.get(t, "#78909C") for t in type_group["charge_type"]]
+    pie_labels = [
+        f"{row['charge_type']} ({int(row['count'])}次)<br>{row['kwh']:.1f} kWh・NT${row['cost']:.0f}"
+        for _, row in type_group.iterrows()
+    ]
+
+    # ── 圖2：站點排行 kWh（橫條）────────────────────────────
+    station_group = (
+        df.groupby("station_full")
+        .agg(total_kwh=("actual_kwh", "sum"), count=("actual_kwh", "count"))
+        .reset_index()
+        .sort_values("total_kwh", ascending=True)
+        .tail(10)
     )
 
-    # 圖1: 能耗趨勢
-    valid_energy = df[df["energy_per_100km"].notna()]
-    if not valid_energy.empty:
-        e_dates = valid_energy["charge_start"].dt.strftime("%m/%d %H:%M")
-        fig.add_trace(
-            go.Scatter(
-                x=e_dates,
-                y=valid_energy["energy_per_100km"],
-                mode="lines+markers",
-                name="能耗",
-                line=dict(color="#2196F3"),
-                marker=dict(size=8),
-            ),
-            row=1, col=1,
-        )
+    # ── 圖3：能耗趨勢 kWh/100km（折線）────────────────────────
+    valid_e = df[df["energy_per_100km"].notna()].sort_values("charge_start")
+    e_dates = valid_e["charge_start"].dt.strftime("%m/%d")
 
-    # 圖2: 充電費用
+    # ── 圖4：每月充電費用（長條）────────────────────────────
+    df_month = df.copy()
+    df_month["month"] = df_month["charge_start"].dt.strftime("%Y-%m")
+    month_group = (
+        df_month.groupby("month")
+        .agg(cost=("charge_cost", "sum"), kwh=("actual_kwh", "sum"))
+        .reset_index()
+        .sort_values("month")
+    )
+
+    # ── 組合成 2×2 子圖 ──────────────────────────────────────
+    fig = make_subplots(
+        rows=2, cols=2,
+        subplot_titles=(
+            "超充 vs 慢充",
+            "站點排行 (kWh)",
+            "能耗趨勢 (kWh/100km)",
+            "每月充電費用 (元)",
+        ),
+        specs=[
+            [{"type": "pie"}, {"type": "bar"}],
+            [{"type": "scatter"}, {"type": "bar"}],
+        ],
+        vertical_spacing=0.18,
+        horizontal_spacing=0.12,
+    )
+
+    # 圖1: 圓餅
+    fig.add_trace(
+        go.Pie(
+            labels=pie_labels,
+            values=type_group["kwh"],
+            hole=0.55,
+            marker=dict(colors=pie_colors),
+            textinfo="percent",
+            showlegend=True,
+        ),
+        row=1, col=1,
+    )
+
+    # 圖2: 站點橫條
     fig.add_trace(
         go.Bar(
-            x=dates,
-            y=df["charge_cost"],
-            name="費用",
-            marker_color="#4CAF50",
+            x=station_group["total_kwh"],
+            y=station_group["station_full"],
+            orientation="h",
+            marker_color="#E53935",
+            text=station_group.apply(
+                lambda r: f"{r['total_kwh']:.1f} kWh ({int(r['count'])}次)", axis=1
+            ),
+            textposition="outside",
+            showlegend=False,
         ),
         row=1, col=2,
     )
 
-    # 圖3: SOC 開始/結束
-    fig.add_trace(
-        go.Bar(x=dates, y=df["start_soc"], name="開始電量", marker_color="#FF9800"),
-        row=2, col=1,
-    )
-    fig.add_trace(
-        go.Bar(x=dates, y=df["end_soc"], name="結束電量", marker_color="#8BC34A"),
-        row=2, col=1,
-    )
+    # 圖3: 能耗折線
+    if not valid_e.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=e_dates,
+                y=valid_e["energy_per_100km"],
+                mode="lines+markers",
+                name="能耗",
+                line=dict(color="#1E88E5", width=2),
+                marker=dict(size=7),
+                showlegend=False,
+            ),
+            row=2, col=1,
+        )
 
-    # 圖4: 里程累積
+    # 圖4: 月費用長條
     fig.add_trace(
-        go.Scatter(
-            x=dates,
-            y=df["current_mileage"],
-            mode="lines+markers",
-            name="累積里程",
-            line=dict(color="#9C27B0"),
-            marker=dict(size=8),
+        go.Bar(
+            x=month_group["month"],
+            y=month_group["cost"],
+            marker_color="#43A047",
+            text=month_group["cost"].apply(lambda v: f"NT${v:.0f}"),
+            textposition="outside",
+            showlegend=False,
         ),
         row=2, col=2,
     )
 
     fig.update_layout(
-        height=700,
+        height=750,
         showlegend=True,
         title_text="充電能耗分析",
         title_font_size=18,
-        barmode="group",
+        legend=dict(orientation="v", x=0.48, y=0.95),
+        margin=dict(t=80, b=40),
     )
-    fig.update_xaxes(tickangle=-30)
+    fig.update_xaxes(tickangle=-20)
+    fig.update_yaxes(row=1, col=2, tickfont=dict(size=11))
 
     return fig
