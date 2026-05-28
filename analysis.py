@@ -107,7 +107,11 @@ def build_charts(df: pd.DataFrame):
     )
 
     # ── 圖3：能耗趨勢 kWh/100km（折線）────────────────────────
-    valid_e = df[df["energy_per_100km"].notna()].sort_values("charge_start")
+    # 過濾離群值：行駛里程 < 15km 的資料能耗計算不具代表性
+    valid_e = (
+        df[df["energy_per_100km"].notna() & (df["last_mileage"] >= 15)]
+        .sort_values("charge_start")
+    )
     e_dates = valid_e["charge_start"].dt.strftime("%m/%d")
 
     # ── 圖4：每月充電費用（長條）────────────────────────────
@@ -202,7 +206,11 @@ def build_charts(df: pd.DataFrame):
         legend=dict(orientation="v", x=0.48, y=0.95),
         margin=dict(t=80, b=40),
     )
-    fig.update_xaxes(tickangle=-20)
+    # 資料多時能耗折線只顯示月份刻度，避免 X 軸擠滿
+    if len(valid_e) > 30:
+        fig.update_xaxes(row=2, col=1, nticks=12, tickangle=-30)
+    else:
+        fig.update_xaxes(tickangle=-20)
     fig.update_yaxes(row=1, col=2, tickfont=dict(size=11))
 
     return fig
