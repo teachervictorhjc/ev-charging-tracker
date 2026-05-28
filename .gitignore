@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+charging.db
+*.db-journal
+~$*
+.DS_Store
+.env
